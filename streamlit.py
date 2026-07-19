@@ -1,12 +1,15 @@
-import streamlit as st
-import requests
+import os
 from typing import Any, Dict, List
+
+import requests
+import streamlit as st
 
 # ----------------------------
 # Config
 # ----------------------------
 st.set_page_config(page_title="Todo Dashboard", page_icon="✅", layout="wide")
-API_BASE = "http://127.0.0.1:8000"  # change to your Render URL when deployed
+API_BASE = os.getenv("API_BASE", "http://127.0.0.1:8000")
+
 
 # ----------------------------
 # Session state
@@ -15,13 +18,15 @@ if "token" not in st.session_state:
     st.session_state.token = ""
 if "username" not in st.session_state:
     st.session_state.username = ""
+if "role" not in st.session_state:
+    st.session_state.role = ""
 
 
 # ----------------------------
 # Helpers
 # ----------------------------
 def api_url(path: str) -> str:
-    return f"{API_BASE}{path}"
+    return f"{API_BASE.rstrip('/')}{path}"
 
 
 def safe_json(resp: requests.Response) -> Any:
@@ -41,15 +46,16 @@ def auth_headers() -> Dict[str, str]:
 def logout() -> None:
     st.session_state.token = ""
     st.session_state.username = ""
+    st.session_state.role = ""
 
 
 def todo_status_icon(complete: bool) -> str:
-    # complete=True -> green tick
     return "✅" if complete else "⏳"
 
 
-def todo_owner_label(todo: Dict[str, Any]) -> str:
-    owner = todo.get("username") or todo.get("owner_username") or todo.get("user_name")
+def my_owner_label(todo: Dict[str, Any]) -> str:
+    # For user panel only
+    owner = todo.get("username")
     if owner and owner == st.session_state.username:
         return "Me"
     return owner or "Me"
@@ -58,7 +64,14 @@ def todo_owner_label(todo: Dict[str, Any]) -> str:
 # ----------------------------
 # API wrappers
 # ----------------------------
-def signup_user(username: str, email: str, first_name: str, last_name: str, password: str, role: str = "user"):
+def signup_user(
+    username: str,
+    email: str,
+    first_name: str,
+    last_name: str,
+    password: str,
+    role: str,
+):
     payload = {
         "username": username,
         "email": email,
@@ -82,10 +95,10 @@ def get_me():
     return requests.get(api_url("/user/"), headers=auth_headers(), timeout=20)
 
 
-def change_password(new_password: str):
+def change_password(current_password: str, new_password: str):
     return requests.put(
         api_url("/user/update/password"),
-        json={"password": new_password},
+        json={"currentPassword": current_password, "newPassword": new_password},
         headers=auth_headers(),
         timeout=20,
     )
@@ -129,17 +142,27 @@ def toggle_complete(todo: Dict[str, Any]):
     )
 
 
+def admin_get_all_todos():
+    return requests.get(api_url("/admin/todos"), headers=auth_headers(), timeout=20)
+
+
+def admin_delete_todo(todo_id: int):
+    return requests.delete(api_url(f"/admin/todos/{todo_id}"), headers=auth_headers(), timeout=20)
+
+
 # ----------------------------
 # Sidebar
 # ----------------------------
 with st.sidebar:
     if st.session_state.token:
         st.success(f"Logged in as: **{st.session_state.username}**")
+        if st.session_state.role:
+            st.caption(f"Role: `{st.session_state.role}`")
         if st.button("Logout"):
             logout()
             st.rerun()
 
-st.title("Todo Service Demo")
+st.title("Todo Application")
 
 # ----------------------------
 # Login / Signup
@@ -164,6 +187,13 @@ if not st.session_state.token:
                     if resp.status_code == 200 and "access_token" in body:
                         st.session_state.token = body["access_token"]
                         st.session_state.username = l_user
+
+                        # fetch role from /user
+                        me_resp = get_me()
+                        me_body = safe_json(me_resp)
+                        if me_resp.status_code == 200 and isinstance(me_body, dict):
+                            st.session_state.role = me_body.get("role", "")
+
                         st.success("Login successful.")
                         st.rerun()
                     else:
@@ -178,14 +208,15 @@ if not st.session_state.token:
             s_first = st.text_input("First Name", key="su_first")
             s_last = st.text_input("Last Name", key="su_last")
             s_pass = st.text_input("Password", type="password", key="su_pass")
+            s_role = st.selectbox("Role", options=["user", "admin"], index=0, key="su_role")
             s_submit = st.form_submit_button("Create Account")
 
         if s_submit:
-            if not all([s_user, s_email, s_first, s_last, s_pass]):
+            if not all([s_user, s_email, s_first, s_last, s_pass, s_role]):
                 st.warning("Fill all signup fields.")
             else:
                 try:
-                    resp = signup_user(s_user, s_email, s_first, s_last, s_pass)
+                    resp = signup_user(s_user, s_email, s_first, s_last, s_pass, s_role)
                     body = safe_json(resp)
                     if resp.status_code in (200, 201):
                         st.success("Signup successful. Please login.")
@@ -208,6 +239,7 @@ with c1:
             resp = get_me()
             body = safe_json(resp)
             if resp.status_code == 200:
+                st.session_state.role = body.get("role", st.session_state.role)
                 st.json(body)
             else:
                 st.error(f"Failed: {body.get('detail', body)}")
@@ -217,16 +249,20 @@ with c1:
 with c2:
     with st.expander("Change Password"):
         with st.form("change_password_form"):
+            current_pw = st.text_input("Current Password", type="password")
             new_pw = st.text_input("New Password", type="password")
             cp_submit = st.form_submit_button("Update Password")
+
         if cp_submit:
-            if not new_pw:
-                st.warning("Enter new password.")
+            if not current_pw or not new_pw:
+                st.warning("Enter current and new password.")
             else:
                 try:
-                    resp = change_password(new_pw)
+                    resp = change_password(current_pw, new_pw)
                     if resp.status_code in (200, 204):
-                        st.success("Password updated.")
+                        st.success("Password updated. Logging out...")
+                        logout()
+                        st.rerun()
                     else:
                         st.error(f"Failed: {safe_json(resp).get('detail', '')}")
                 except Exception as e:
@@ -235,30 +271,28 @@ with c2:
 st.divider()
 
 # ----------------------------
-# Load todos
+# My Todos by Priority
 # ----------------------------
-todos: List[Dict[str, Any]] = []
+st.subheader("My Todos by Priority")
+
+my_todos: List[Dict[str, Any]] = []
 try:
     resp = get_todos()
     body = safe_json(resp)
     if resp.status_code == 200 and isinstance(body, list):
-        todos = body
+        my_todos = body
     else:
-        st.warning(f"Could not load todos: {body.get('detail', body)}")
+        st.warning(f"Could not load your todos: {body.get('detail', body)}")
 except Exception as e:
     st.warning(f"Todo fetch error: {e}")
 
-# ----------------------------
-# Todo board
-# ----------------------------
-st.subheader("Todos by Priority")
-cols = st.columns(5)
+my_cols = st.columns(5)
 
 for priority in range(1, 6):
-    with cols[priority - 1]:
+    with my_cols[priority - 1]:
         st.markdown(f"### Priority {priority}")
 
-        with st.form(f"add_todo_p{priority}"):
+        with st.form(f"add_todo_p{priority}", clear_on_submit=True):
             t_title = st.text_input("Title", key=f"title_{priority}")
             t_desc = st.text_area("Description", key=f"desc_{priority}")
             add_submit = st.form_submit_button("Add Todo")
@@ -270,17 +304,17 @@ for priority in range(1, 6):
                 st.warning("Description must be at least 3 chars.")
             else:
                 try:
-                    resp = add_todo(t_title, t_desc, priority)
-                    body = safe_json(resp)
-                    if resp.status_code in (200, 201):
+                    add_resp = add_todo(t_title, t_desc, priority)
+                    add_body = safe_json(add_resp)
+                    if add_resp.status_code in (200, 201):
                         st.success("Todo added.")
                         st.rerun()
                     else:
-                        st.error(f"Add failed: {body.get('detail', body)}")
+                        st.error(f"Add failed: {add_body.get('detail', add_body)}")
                 except Exception as e:
                     st.error(f"Error: {e}")
 
-        priority_todos = [t for t in todos if t.get("priority") == priority]
+        priority_todos = [t for t in my_todos if t.get("priority") == priority]
         if not priority_todos:
             st.caption("No todos")
         else:
@@ -289,22 +323,21 @@ for priority in range(1, 6):
                 complete = bool(todo.get("complete", False))
                 title = todo.get("title", "Untitled")
                 desc = todo.get("description", "")
-                owner = todo_owner_label(todo)
                 icon = todo_status_icon(complete)
 
                 st.markdown(f"{icon} **{title}**")
                 st.write(desc)
-                st.caption(f"Owner: {owner}")
+                st.caption(f"Owner: {my_owner_label(todo)}")
 
                 b1, b2, b3 = st.columns(3)
                 with b1:
                     if st.button("Toggle", key=f"toggle_{todo_id}"):
                         try:
-                            resp = toggle_complete(todo)
-                            if resp.status_code in (200, 204):
+                            tr = toggle_complete(todo)
+                            if tr.status_code in (200, 204):
                                 st.rerun()
                             else:
-                                st.error(f"Toggle failed: {safe_json(resp).get('detail', '')}")
+                                st.error(f"Toggle failed: {safe_json(tr).get('detail', '')}")
                         except Exception as e:
                             st.error(f"Error: {e}")
 
@@ -315,11 +348,11 @@ for priority in range(1, 6):
                 with b3:
                     if st.button("Delete", key=f"delete_{todo_id}"):
                         try:
-                            resp = delete_todo(todo_id)
-                            if resp.status_code in (200, 204):
+                            dr = delete_todo(todo_id)
+                            if dr.status_code in (200, 204):
                                 st.rerun()
                             else:
-                                st.error(f"Delete failed: {safe_json(resp).get('detail', '')}")
+                                st.error(f"Delete failed: {safe_json(dr).get('detail', '')}")
                         except Exception as e:
                             st.error(f"Error: {e}")
 
@@ -348,13 +381,13 @@ for priority in range(1, 6):
                             st.warning("Description must be at least 3 chars.")
                         else:
                             try:
-                                resp = update_todo(todo_id, e_title, e_desc, e_priority, e_complete)
-                                if resp.status_code in (200, 204):
+                                ur = update_todo(todo_id, e_title, e_desc, e_priority, e_complete)
+                                if ur.status_code in (200, 204):
                                     st.session_state[f"editing_{todo_id}"] = False
                                     st.success("Todo updated.")
                                     st.rerun()
                                 else:
-                                    st.error(f"Update failed: {safe_json(resp).get('detail', '')}")
+                                    st.error(f"Update failed: {safe_json(ur).get('detail', '')}")
                             except Exception as e:
                                 st.error(f"Error: {e}")
 
@@ -363,3 +396,57 @@ for priority in range(1, 6):
                         st.rerun()
 
                 st.divider()
+
+# ----------------------------
+# Admin Panel by Priority (Delete only)
+# ----------------------------
+if st.session_state.role == "admin":
+    st.divider()
+    st.subheader("Admin Panel (All Users Todos)")
+    st.caption("Admin can view all todos and delete them. Update is disabled.")
+
+    admin_todos: List[Dict[str, Any]] = []
+    try:
+        a_resp = admin_get_all_todos()
+        a_body = safe_json(a_resp)
+        if a_resp.status_code == 200 and isinstance(a_body, list):
+            admin_todos = a_body
+        else:
+            st.warning(f"Could not load admin todos: {a_body.get('detail', a_body)}")
+    except Exception as e:
+        st.warning(f"Admin todo fetch error: {e}")
+
+    admin_cols = st.columns(5)
+
+    for priority in range(1, 6):
+        with admin_cols[priority - 1]:
+            st.markdown(f"### Priority {priority}")
+
+            p_todos = [t for t in admin_todos if t.get("priority") == priority]
+            if not p_todos:
+                st.caption("No todos")
+            else:
+                for todo in p_todos:
+                    tid = todo.get("id")
+                    title = todo.get("title", "Untitled")
+                    desc = todo.get("description", "")
+                    complete = bool(todo.get("complete", False))
+                    icon = todo_status_icon(complete)
+                    user_id = todo.get("user_id", "NA")
+
+                    st.markdown(f"{icon} **{title}**")
+                    st.write(desc)
+                    st.caption(f"User ID: {user_id}")
+
+                    if st.button("Delete", key=f"admin_delete_{tid}"):
+                        try:
+                            d_resp = admin_delete_todo(tid)
+                            if d_resp.status_code in (200, 204):
+                                st.success("Todo deleted.")
+                                st.rerun()
+                            else:
+                                st.error(f"Delete failed: {safe_json(d_resp).get('detail', '')}")
+                        except Exception as e:
+                            st.error(f"Error: {e}")
+
+                    st.divider()
